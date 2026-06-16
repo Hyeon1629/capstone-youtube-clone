@@ -1,0 +1,139 @@
+const express = require('express');
+const router = express.Router();
+const multer = require('multer');
+const path = require('path'); // [수정] path 모듈이 누락되어 추가했습니다.
+var ffmpeg = require('fluent-ffmpeg');
+
+// [수정] 윈도우 환경을 위해 FFmpeg와 FFprobe 경로를 명시적으로 설정합니다.
+ffmpeg.setFfmpegPath("C:\\ffmpeg\\bin\\ffmpeg.exe");
+ffmpeg.setFfprobePath("C:\\ffmpeg\\bin\\ffprobe.exe");
+
+const { Video } = require("../models/Video");
+const { Subscriber } = require("../models/Subscriber");
+const { auth } = require("../middleware/auth");
+
+var storage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        cb(null, 'uploads/')
+    },
+    filename: (req, file, cb) => {
+        cb(null, `${Date.now()}_${file.originalname}`)
+    }
+})
+
+// [수정] fileFilter에서 발생하는 잠재적 에러 방지
+const upload = multer({ 
+    storage: storage,
+    fileFilter: (req, file, cb) => {
+        const ext = path.extname(file.originalname)
+        if (ext !== '.mp4') {
+            return cb(new Error('only mp4 is allowed'), false);
+        }
+        cb(null, true)
+    }
+}).single("file")
+
+
+//=================================
+//          Video
+//=================================
+
+router.post("/uploadfiles", (req, res) => {
+    upload(req, res, err => {
+        if (err) {
+            return res.json({ success: false, err })
+        }
+        // [수정] 클라이언트(UploadVideoPage.js)에서 url이라는 이름으로 받고 있으므로 이름을 맞춥니다.
+        return res.json({ success: true, url: res.req.file.path, fileName: res.req.file.filename })
+    })
+});
+
+
+router.post("/thumbnail", (req, res) => {
+
+    let thumbsFilePath ="";
+    let fileDuration ="";
+
+    // [중요] ffprobe와 screenshots은 비동기이므로 순서 제어가 필요합니다.
+    ffmpeg.ffprobe(req.body.filePath, function(err, metadata){
+        if (err || !metadata) {
+            console.error(err);
+            return res.json({ success: false, err });
+        }
+        
+        console.dir(metadata);
+        fileDuration = metadata.format.duration;
+
+        // 비디오 정보 추출에 성공한 후 screenshots를 실행합니다.
+        ffmpeg(req.body.filePath)
+            .on('filenames', function (filenames) {
+                console.log('Will generate ' + filenames.join(', '))
+                thumbsFilePath = "uploads/thumbnails/" + filenames[0];
+            })
+            .on('end', function () {
+                console.log('Screenshots taken');
+                // [수정] 클라이언트에서 url이라는 이름으로 섬네일 경로를 받고 있으므로 이름을 맞춥니다.
+                return res.json({ 
+                    success: true, 
+                    url: thumbsFilePath, 
+                    fileDuration: fileDuration
+                })
+            })
+            .on('error', function(err) {
+                console.error(err);
+                return res.json({ success: false, err });
+            })
+            .screenshots({
+                count: 3,
+                folder: 'uploads/thumbnails',
+                size:'320x240',
+                filename:'thumbnail-%b.png'
+            });
+    });
+});
+
+// ... 나머지 getVideos, uploadVideo 등은 동일 ...
+router.get("/getVideos", (req, res) => {
+    Video.find()
+        .populate('writer')
+        .exec((err, videos) => {
+            if(err) return res.status(400).send(err);
+            res.status(200).json({ success: true, videos })
+        })
+});
+
+router.post("/uploadVideo", (req, res) => {
+    const video = new Video(req.body)
+    video.save((err, video) => {
+        if(err) return res.status(400).json({ success: false, err })
+        return res.status(200).json({ success: true })
+    })
+});
+
+router.post("/getVideo", (req, res) => {
+    Video.findOne({ "_id" : req.body.videoId })
+    .populate('writer')
+    .exec((err, video) => {
+        if(err) return res.status(400).send(err);
+        res.status(200).json({ success: true, video })
+    })
+});
+
+router.post("/getSubscriptionVideos", (req, res) => {
+    Subscriber.find({ 'userFrom': req.body.userFrom })
+    .exec((err, subscribers)=> {
+        if(err) return res.status(400).send(err);
+        let subscribedUser = [];
+        subscribers.map((subscriber, i)=> {
+            subscribedUser.push(subscriber.userTo)
+        })
+        Video.find({ writer: { $in: subscribedUser }})
+            .populate('writer')
+            .exec((err, videos) => {
+                if(err) return res.status(400).send(err);
+                res.status(200).json({ success: true, videos })
+            })
+    })
+});
+
+module.exports = router;
